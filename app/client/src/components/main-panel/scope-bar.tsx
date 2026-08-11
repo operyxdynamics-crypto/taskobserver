@@ -2,47 +2,31 @@ import { useUIStore } from '@/stores/ui-store'
 import { Button } from '@/components/ui/button'
 import { LogsModal } from './logs-modal'
 import { AgentCombobox } from './agent-combobox'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
-import {
-  ArrowDownToLine,
-  Trash2,
-  ChevronsDownUp,
-  ChevronsUpDown,
-} from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
-import { api } from '@/lib/api-client'
+import { ArrowDownToLine, SquarePen, BarChart3, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 
 export function ScopeBar() {
   const {
-    selectedProjectId,
     selectedSessionId,
-    setSelectedSessionId,
     autoFollow,
     setAutoFollow,
     expandedEventIds,
     collapseAllEvents,
     requestExpandAll,
+    setEditingSessionId,
   } = useUIStore()
-  const queryClient = useQueryClient()
 
-  if (!selectedProjectId || !selectedSessionId) return null
+  // Only a selected session is required. Unassigned sessions route as
+  // `#/_/<sessionId>` with no project, so selectedProjectId is null — gating
+  // on it here hid the whole bar (agent combobox + session icons) on those
+  // sessions. The bar's contents only depend on the session.
+  if (!selectedSessionId) return null
 
   return (
     <div className="flex items-center gap-2 px-3 py-2 border-b border-border min-h-[40px]">
       <AgentCombobox />
 
       <div className="flex items-center gap-1 shrink-0">
-        <LogsModal />
+        {/* Follow */}
         <Button
           variant={autoFollow ? 'default' : 'ghost'}
           size="icon"
@@ -52,6 +36,7 @@ export function ScopeBar() {
         >
           <ArrowDownToLine className="h-3.5 w-3.5" />
         </Button>
+        {/* Expand/Collapse */}
         <Button
           variant="ghost"
           size="icon"
@@ -71,52 +56,28 @@ export function ScopeBar() {
             <ChevronsUpDown className="h-3.5 w-3.5" />
           )}
         </Button>
-        <AlertDialog>
-          <AlertDialogTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 text-muted-foreground hover:text-destructive"
-              title="Delete or clear session"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete or clear session?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This only affects Observe logs. Your original Claude session files are not modified.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={async () => {
-                  if (selectedSessionId) {
-                    await api.clearSessionEvents(selectedSessionId)
-                    queryClient.invalidateQueries({ queryKey: ['events'] })
-                  }
-                }}
-              >
-                Clear logs
-              </AlertDialogAction>
-              <AlertDialogAction
-                variant="destructive"
-                onClick={async () => {
-                  if (selectedSessionId) {
-                    await api.deleteSession(selectedSessionId)
-                    setSelectedSessionId(null)
-                    queryClient.invalidateQueries({ queryKey: ['sessions'] })
-                    queryClient.invalidateQueries({ queryKey: ['events'] })
-                  }
-                }}
-              >
-                Delete session
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        {/* Logs */}
+        <LogsModal />
+        {/* Stats */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 text-muted-foreground hover:text-foreground"
+          onClick={() => setEditingSessionId(selectedSessionId, 'stats')}
+          title="Session stats"
+        >
+          <BarChart3 className="h-3.5 w-3.5" />
+        </Button>
+        {/* Edit */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 text-muted-foreground hover:text-foreground"
+          onClick={() => setEditingSessionId(selectedSessionId)}
+          title="Edit session"
+        >
+          <SquarePen className="h-3.5 w-3.5" />
+        </Button>
       </div>
     </div>
   )

@@ -1,333 +1,257 @@
 // app/server/src/routes/events.ts
+//
+// Per the three-layer contract spec
+// (docs/specs/2026-04-25-three-layer-contract-design.md
+// §"Layer 2 Contract — Server Behavior"). Steps:
+//
+//   1. Validate envelope.
+//   2. Upsert session (consume _meta.session.* on first write only).
+//   3. Resolve project (sticky after first assignment).
+//   4. Upsert agent (consume _meta.agent.* on first write; agent_class
+//      locked at first write).
+//   5. Insert event row.
+//   6. Apply flags in spec order: clear → start → stop.
+//   7. Compose response — including a `requests` array of named
+//      callbacks when state is missing (see Task 3.6).
+//   8. Broadcast.
+
 import { Hono } from 'hono'
 import type { EventStore } from '../storage/types'
-import type { ParsedEvent } from '../types'
-import { parseRawEvent } from '../parser'
+import { DuplicateEventSignatureError } from '../storage/types'
+import type { EventEnvelope, ParsedEvent } from '../types'
+import { validateEnvelope, EnvelopeValidationError } from '../parser'
 import { resolveProject } from '../services/project-resolver'
+import { computeEventSignature } from '../utils/event-signature'
 import { config } from '../config'
+import { apiError } from '../errors'
 
 type Env = {
   Variables: {
     store: EventStore
     broadcastToSession: (sessionId: string, msg: object) => void
     broadcastToAll: (msg: object) => void
+    broadcastActivity: (sessionId: string, eventId: number, projectId: number | null) => void
   }
 }
 
 const router = new Hono<Env>()
-
 const LOG_LEVEL = config.logLevel
 
-// Track root agent IDs per session (sessionId -> agentId)
-const sessionRootAgents = new Map<string, string>()
-
-// Track pending Agent tool metadata so we can name subagents early.
-// When PreToolUse:Agent fires, we store name+description keyed by tool_use_id
-// and also push onto a per-session FIFO queue. The queue is necessary because
-// subagent events carry only agent_id (not the parent tool_use_id), so we can't
-// directly look up by tool_use_id when a new subagent first appears.
-//
-// When multiple Agent tools are invoked concurrently (e.g. two subagents spawned
-// in the same turn), each gets its own queue entry so names are assigned 1:1.
-interface PendingAgentMeta { name: string | null; description: string | null }
-const pendingAgentMeta = new Map<string, PendingAgentMeta>() // toolUseId -> { name, description }
-const pendingAgentTypes = new Map<string, string>() // toolUseId -> subagent_type
-const pendingAgentMetaQueue = new Map<string, PendingAgentMeta[]>() // sessionId -> FIFO queue
-const namedAgents = new Map<string, Set<string>>() // sessionId -> set of agent IDs already named via queue
-
-async function ensureRootAgent(
-  store: EventStore,
-  sessionId: string,
-): Promise<string> {
-  let rootId = sessionRootAgents.get(sessionId)
-  if (!rootId) {
-    rootId = sessionId
-    await store.upsertAgent(rootId, sessionId, null, null, null)
-    sessionRootAgents.set(sessionId, rootId)
-  }
-  return rootId
-}
-
-// POST /events
 router.post('/events', async (c) => {
   const store = c.get('store')
   const broadcastToSession = c.get('broadcastToSession')
   const broadcastToAll = c.get('broadcastToAll')
+  const broadcastActivity = c.get('broadcastActivity')
+
+  let raw: unknown
+  try {
+    raw = await c.req.json()
+  } catch {
+    return apiError(c, 400, 'Invalid JSON body')
+  }
+
+  let envelope: EventEnvelope
+  let timestamp: number
+  try {
+    const validated = validateEnvelope(raw)
+    envelope = validated.envelope
+    timestamp = validated.timestamp
+  } catch (err) {
+    if (err instanceof EnvelopeValidationError) {
+      return c.json({ error: { message: err.message, missingFields: err.missingFields } }, 400)
+    }
+    throw err
+  }
+
+  if (LOG_LEVEL === 'debug' || LOG_LEVEL === 'trace') {
+    const payloadStr = JSON.stringify(envelope.payload)
+    const trimmed = LOG_LEVEL === 'trace' ? payloadStr : payloadStr.slice(0, 500)
+    console.log(
+      `[HOOK:${envelope.hookName}] agentClass=${envelope.agentClass} session=${envelope.sessionId} ${trimmed}`,
+    )
+  }
+
+  // ---- Step 1.5: dedup pre-check -----------------------------------------
+  // Hash (session_id, agent_id, hook_name, cwd, payload, _meta, flags) plus a
+  // 5-second timestamp bucket. Misconfigured plugin setups that fire the same
+  // hook twice land in the same bucket; identical content >5s apart does not.
+  const signatureHash = computeEventSignature(envelope, timestamp)
+  const existing = await c.get('store').findEventBySignatureHash(signatureHash)
+  if (existing) {
+    console.log(
+      `[dedup] hook=${envelope.hookName} session=${envelope.sessionId} orig_event_id=${existing.id}`,
+    )
+    return c.json({ id: existing.id, deduplicated: true }, 201)
+  }
 
   try {
-    const body = await c.req.json()
-
-    // Support both envelope format and legacy flat format
-    let hookPayload: Record<string, unknown>
-    let meta: { env?: Record<string, string> } = {}
-
-    if (body.hook_payload) {
-      hookPayload = body.hook_payload as Record<string, unknown>
-      meta = (body.meta as typeof meta) || {}
-    } else {
-      hookPayload = body
-    }
-
-    if (LOG_LEVEL === 'debug' || LOG_LEVEL === 'trace') {
-      const logKeys = Object.keys(hookPayload).join(', ')
-      const payload = JSON.stringify(hookPayload)
-      const logPayload =
-        LOG_LEVEL === 'trace'
-          ? `Payload: ${payload}`
-          : `Keys: ${logKeys} \nPayload: ${payload.slice(0, 500)}`
-
-      if (hookPayload.hook_event_name) {
-        const toolInfo = hookPayload.tool_name ? `tool:${hookPayload.tool_name} tool_use_id:${hookPayload.tool_use_id}` : ''
-        console.log(`[HOOK:${hookPayload.hook_event_name}] ${toolInfo} \n${logPayload}\n---`)
-      } else {
-        console.log('[EVENT]', logPayload)
-      }
-    }
-
-    const parsed = parseRawEvent(hookPayload)
-
-    // Resolve project - only on first event for this session
-    const existingSession = await store.getSessionById(parsed.sessionId)
-    let effectiveProjectId: number
-
-    if (existingSession) {
-      effectiveProjectId = existingSession.project_id
-    } else {
-      const projectSlugOverride = meta.env?.AGENTS_OBSERVE_PROJECT_SLUG || null
-      const resolved = await resolveProject(store, {
-        sessionId: parsed.sessionId,
-        slug: projectSlugOverride,
-        transcriptPath: parsed.transcriptPath,
-      })
-      effectiveProjectId = resolved.projectId
-    }
-
+    // ---- Step 2: upsert session ------------------------------------------
+    // Read existing row first so we can tell whether this is a fresh
+    // session — `requests` and project resolution both depend on that.
+    const sessionBefore = await store.getSessionById(envelope.sessionId)
+    const sessionHints = envelope._meta?.session
     await store.upsertSession(
-      parsed.sessionId,
-      effectiveProjectId,
-      parsed.slug,
-      Object.keys(parsed.metadata).length > 0 ? parsed.metadata : null,
-      parsed.timestamp,
+      envelope.sessionId,
+      sessionBefore?.project_id ?? null,
+      sessionHints?.slug ?? null,
+      sessionHints?.metadata ?? null,
+      timestamp,
+      sessionHints?.transcriptPath ?? null,
+      sessionHints?.startCwd ?? null,
     )
 
-    const rootAgentId = await ensureRootAgent(store, parsed.sessionId)
+    // Re-read so we work with the post-upsert canonical row (slug,
+    // start_cwd, transcript_path now fully populated).
+    const session = await store.getSessionById(envelope.sessionId)
 
-    // When PreToolUse:Agent fires, stash name + description for early naming.
-    // We store it both by toolUseId (for definitive lookup at PostToolUse) and
-    // in a per-session FIFO queue (for early naming when subagent events arrive
-    // before PostToolUse, since those events don't carry the parent tool_use_id).
-    if (parsed.subtype === 'PreToolUse' && parsed.toolName === 'Agent') {
-      const meta: PendingAgentMeta = { name: parsed.subAgentName, description: parsed.subAgentDescription }
-      if (meta.name || meta.description) {
-        if (parsed.toolUseId) {
-          pendingAgentMeta.set(parsed.toolUseId, meta)
-        }
-        const queue = pendingAgentMetaQueue.get(parsed.sessionId) || []
-        queue.push(meta)
-        pendingAgentMetaQueue.set(parsed.sessionId, queue)
-      }
-      // Stash agent type from tool_input.subagent_type
-      const agentType = (hookPayload as any)?.tool_input?.subagent_type
-      if (agentType && parsed.toolUseId) {
-        pendingAgentTypes.set(parsed.toolUseId, agentType)
-      }
-    }
-
-    // If the event has an ownerAgentId (from payload.agent_id), this event
-    // belongs to that agent. Ensure the agent record exists.
-    if (parsed.ownerAgentId && parsed.ownerAgentId !== rootAgentId) {
-      // Only consume a queue entry for agents we haven't named yet.
-      const sessionNamed = namedAgents.get(parsed.sessionId)
-      const alreadyNamed = sessionNamed?.has(parsed.ownerAgentId) ?? false
-      let pending: PendingAgentMeta | null = null
-
-      if (!alreadyNamed) {
-        const queue = pendingAgentMetaQueue.get(parsed.sessionId)
-        if (queue && queue.length > 0) {
-          pending = queue.shift()!
-          if (queue.length === 0) {
-            pendingAgentMetaQueue.delete(parsed.sessionId)
-          }
-        }
-        if (pending) {
-          if (!sessionNamed) {
-            namedAgents.set(parsed.sessionId, new Set([parsed.ownerAgentId]))
-          } else {
-            sessionNamed.add(parsed.ownerAgentId)
-          }
-        }
-      }
-
-      // Extract agent_type from the hook payload — every subagent event carries it
-      const ownerAgentType: string | null = (hookPayload as any)?.agent_type ?? null
-
-      await store.upsertAgent(
-        parsed.ownerAgentId,
-        parsed.sessionId,
-        rootAgentId,
-        pending?.name ?? null,
-        pending?.description ?? null,
-        ownerAgentType,
-      )
-    }
-    let agentId = parsed.ownerAgentId || rootAgentId
-
-    // Create/update subagent records (from Agent tool PostToolUse or SubagentStop)
-    if (parsed.subAgentId) {
-      let subAgentName = parsed.subAgentName
-      let subAgentDescription = parsed.subAgentDescription
-      let subAgentType: string | null = (hookPayload as any)?.agent_type ?? null
-      if (parsed.subtype === 'PostToolUse' && parsed.toolName === 'Agent' && parsed.toolUseId) {
-        const metaFromPre = pendingAgentMeta.get(parsed.toolUseId)
-        if (metaFromPre) {
-          subAgentName = subAgentName || metaFromPre.name
-          subAgentDescription = subAgentDescription || metaFromPre.description
-          pendingAgentMeta.delete(parsed.toolUseId)
-        }
-        // Agent type: prefer stashed value from PreToolUse, then tool_input/tool_response
-        const toolResponse = (hookPayload as any)?.tool_response
-        subAgentType = pendingAgentTypes.get(parsed.toolUseId)
-          ?? (hookPayload as any)?.tool_input?.subagent_type
-          ?? toolResponse?.agentType
-          ?? toolResponse?.subagent_type
-          ?? subAgentType
-        pendingAgentTypes.delete(parsed.toolUseId)
-      }
-
-      await store.upsertAgent(
-        parsed.subAgentId,
-        parsed.sessionId,
-        rootAgentId,
-        subAgentName,
-        subAgentDescription,
-        subAgentType,
-      )
-
-      // agent_progress events belong to the subagent
-      if (parsed.subtype === 'agent_progress') {
-        agentId = parsed.subAgentId
-      }
-    }
-
-    // Session lifecycle: SessionEnd stops the session, any other event reactivates a stopped session.
-    if (parsed.subtype === 'SessionEnd') {
-      await store.updateSessionStatus(parsed.sessionId, 'stopped')
-      broadcastToAll({
-        type: 'session_update',
-        data: { id: parsed.sessionId, status: 'stopped' },
-      })
-    } else {
-      const session = await store.getSessionById(parsed.sessionId)
-      if (session && session.status === 'stopped') {
-        await store.updateSessionStatus(parsed.sessionId, 'active')
-        broadcastToAll({
-          type: 'session_update',
-          data: { id: parsed.sessionId, status: 'active' },
-        })
-      }
-    }
-
-    // Set status for tool events
-    let status = 'pending'
-    if (parsed.subtype === 'PreToolUse') status = 'running'
-    else if (parsed.subtype === 'PostToolUse') status = 'completed'
-
-    const eventId = await store.insertEvent({
-      agentId,
-      sessionId: parsed.sessionId,
-      type: parsed.type,
-      subtype: parsed.subtype,
-      toolName: parsed.toolName,
-      summary: null, // computed client-side
-      timestamp: parsed.timestamp,
-      payload: parsed.raw,
-      toolUseId: parsed.toolUseId,
-      status,
+    // ---- Step 3: project resolution --------------------------------------
+    const resolvedProjectId = await resolveProject(store, {
+      sessionId: envelope.sessionId,
+      meta: envelope._meta?.project,
+      flags: envelope.flags,
+      startCwd: session?.start_cwd ?? null,
+      transcriptPath: session?.transcript_path ?? null,
+      currentProjectId: session?.project_id ?? null,
     })
+    if (resolvedProjectId !== null && resolvedProjectId !== session?.project_id) {
+      await store.updateSessionProject(envelope.sessionId, resolvedProjectId)
+    }
 
+    // ---- Step 4: upsert agent --------------------------------------------
+    const agentHints = envelope._meta?.agent
+    await store.upsertAgent(
+      envelope.agentId,
+      envelope.sessionId, // accepted for backwards-compat; not persisted
+      null,
+      agentHints?.name ?? null,
+      agentHints?.description ?? null,
+      agentHints?.type ?? null,
+      envelope.agentClass,
+    )
+
+    // ---- Step 5: insert event row ----------------------------------------
+    const eventStoreMeta: Record<string, unknown> | null = envelope._meta
+      ? (envelope._meta as Record<string, unknown>)
+      : null
+    let eventId: number
+    try {
+      const inserted = await store.insertEvent({
+        agentId: envelope.agentId,
+        sessionId: envelope.sessionId,
+        hookName: envelope.hookName,
+        timestamp,
+        payload: envelope.payload,
+        cwd: envelope.cwd ?? null,
+        _meta: eventStoreMeta,
+        signatureHash,
+      })
+      eventId = inserted.eventId
+    } catch (err) {
+      // Race: another concurrent identical POST inserted the row between
+      // the pre-check and our INSERT. UNIQUE constraint surfaces here as
+      // DuplicateEventSignatureError — return the winner's id, same as
+      // the hit path. Skip the rest of the pipeline; the original event
+      // already broadcast / applied flags / etc.
+      if (err instanceof DuplicateEventSignatureError) {
+        const winner = await store.findEventBySignatureHash(signatureHash)
+        if (winner) {
+          console.log(
+            `[dedup:race] hook=${envelope.hookName} session=${envelope.sessionId} orig_event_id=${winner.id}`,
+          )
+          return c.json({ id: winner.id, deduplicated: true }, 201)
+        }
+      }
+      throw err
+    }
+
+    // ---- Step 6: apply flags in spec order (clear → start → stop) --------
+    const flags = envelope.flags ?? {}
+    const wasPending = session?.pending_notification_ts ?? null
+    let pendingTransition: 'set' | 'cleared' | 'none' = 'none'
+    if (flags.clearsNotification) {
+      await store.clearSessionNotification(envelope.sessionId)
+      if (wasPending !== null) pendingTransition = 'cleared'
+    }
+    if (flags.startsNotification) {
+      await store.startSessionNotification(envelope.sessionId, timestamp)
+      // Set transition only if we weren't already pending (or just cleared).
+      const wasJustCleared = pendingTransition === 'cleared'
+      if (wasPending === null || wasJustCleared) pendingTransition = 'set'
+    }
+    if (flags.stopsSession) {
+      await store.stopSession(envelope.sessionId, timestamp)
+    }
+
+    // ---- Step 7: compose response (callbacks) ----------------------------
+    // Refresh session row so we see post-upsert slug + the freshly
+    // created flag. A request fires only when the session lacks a slug
+    // AND the envelope provided _meta.session.transcriptPath (the agent
+    // class can satisfy `getSessionInfo`).
+    const sessionAfter = await store.getSessionById(envelope.sessionId)
+    const requests: Array<{
+      name: string
+      callback: string
+      args: Record<string, unknown>
+    }> = []
+    if (sessionAfter && !sessionAfter.slug && envelope._meta?.session?.transcriptPath) {
+      requests.push({
+        name: 'getSessionInfo',
+        callback: `/api/callbacks/session-info/${encodeURIComponent(envelope.sessionId)}`,
+        args: {
+          transcriptPath: envelope._meta.session.transcriptPath,
+          agentClass: envelope.agentClass,
+        },
+      })
+    }
+
+    // ---- Step 8: broadcast ------------------------------------------------
     const event: ParsedEvent = {
       id: eventId,
-      agentId,
-      sessionId: parsed.sessionId,
-      type: parsed.type,
-      subtype: parsed.subtype,
-      toolName: parsed.toolName,
-      toolUseId: parsed.toolUseId,
-      status,
-      timestamp: parsed.timestamp,
-      payload: parsed.raw,
+      agentId: envelope.agentId,
+      sessionId: envelope.sessionId,
+      hookName: envelope.hookName,
+      timestamp,
+      cwd: envelope.cwd ?? null,
+      _meta: (envelope._meta as Record<string, unknown> | undefined) ?? null,
+      payload: envelope.payload,
+    }
+    broadcastToSession(envelope.sessionId, { type: 'event', data: event })
+    // Use the post-upsert canonical projectId — `resolvedProjectId` if
+    // we just (re)assigned, otherwise whatever's already on the row.
+    const broadcastProjectId =
+      resolvedProjectId ?? (session?.project_id as number | null | undefined) ?? null
+    broadcastActivity(envelope.sessionId, eventId, broadcastProjectId)
+
+    if (flags.stopsSession) {
+      broadcastToAll({
+        type: 'session_update',
+        data: { id: envelope.sessionId, status: 'stopped' },
+      })
+    }
+    if (pendingTransition === 'set') {
+      broadcastToAll({
+        type: 'notification',
+        data: {
+          sessionId: envelope.sessionId,
+          projectId: resolvedProjectId ?? sessionAfter?.project_id ?? null,
+          ts: timestamp,
+        },
+      })
+    } else if (pendingTransition === 'cleared') {
+      broadcastToAll({
+        type: 'notification_clear',
+        data: { sessionId: envelope.sessionId, ts: timestamp },
+      })
     }
 
-    broadcastToSession(parsed.sessionId, { type: 'event', data: event })
-
-    // Build response -- request local data if the server is missing info
-    const requests: Array<{ cmd: string; args: Record<string, unknown>; callback: string }> = []
-
-    // Request session slug if missing
-    if (parsed.raw.transcript_path) {
-      const session = await store.getSessionById(parsed.sessionId)
-      if (session && !session.slug) {
-        requests.push({
-          cmd: 'getSessionSlug',
-          args: { transcript_path: parsed.raw.transcript_path },
-          callback: `/api/sessions/${encodeURIComponent(parsed.sessionId)}/metadata`,
-        })
-      }
-    }
-
-    const responseBody: Record<string, unknown> = {
-      status: 'OK',
-      meta: {
-        event_id: eventId,
-        session_id: parsed.sessionId,
-        project_id: effectiveProjectId,
-      },
-    }
-
-    if (requests.length > 0) {
-      responseBody.requests = requests
-    }
-
+    const responseBody: Record<string, unknown> = { id: eventId }
+    if (requests.length > 0) responseBody.requests = requests
     return c.json(responseBody, 201)
   } catch (error) {
     console.error('Error processing event:', error)
-    return c.json({ error: 'Invalid request' }, 400)
+    const message = error instanceof Error ? error.message : String(error)
+    return apiError(c, 500, 'Failed to process event', { details: message })
   }
 })
-
-// GET /events/:id/thread
-router.get('/events/:id/thread', async (c) => {
-  const store = c.get('store')
-  const eventId = parseInt(c.req.param('id'))
-  const rows = await store.getThreadForEvent(eventId)
-  const events: ParsedEvent[] = rows.map((r) => ({
-    id: r.id,
-    agentId: r.agent_id,
-    sessionId: r.session_id,
-    type: r.type,
-    subtype: r.subtype,
-    toolName: r.tool_name,
-    toolUseId: r.tool_use_id || null,
-    status: r.status || 'pending',
-    timestamp: r.timestamp,
-    payload: JSON.parse(r.payload),
-  }))
-  return c.json(events)
-})
-
-/** Remove a single session from the in-memory root agent cache */
-export function removeSessionRootAgent(sessionId: string): void {
-  sessionRootAgents.delete(sessionId)
-  pendingAgentMetaQueue.delete(sessionId)
-  namedAgents.delete(sessionId)
-}
-
-/** Clear all in-memory session state */
-export function clearSessionRootAgents(): void {
-  sessionRootAgents.clear()
-  pendingAgentMeta.clear()
-  pendingAgentMetaQueue.clear()
-  namedAgents.clear()
-}
 
 export default router

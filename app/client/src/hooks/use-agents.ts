@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api-client'
 import type { Agent, ServerAgent, ParsedEvent } from '@/types'
@@ -11,7 +11,10 @@ const pendingFetches = new Set<string>()
 /**
  * Derives full Agent objects from server metadata + events.
  * Status, eventCount, and timing are computed from events.
- * Detects unknown agents and fetches their metadata on demand.
+ * Detects unknown agents and fetches their metadata on demand — that
+ * fetch is a side effect and lives in a useEffect, not the render-time
+ * useMemo that builds the Agent[] (React's rules: pure renders, side
+ * effects in useEffect).
  */
 export function useAgents(sessionId: string | null, events: ParsedEvent[] | undefined): Agent[] {
   const queryClient = useQueryClient()
@@ -22,87 +25,143 @@ export function useAgents(sessionId: string | null, events: ParsedEvent[] | unde
     enabled: !!sessionId,
   })
 
-  return useMemo(() => {
-    if (!events) return []
-
-    // Build per-agent stats from events
-    const agentStats = new Map<string, {
-      eventCount: number
-      firstEventAt: number
-      lastEventAt: number
-      lastStoppedAt: number // timestamp of last stop signal, 0 if never
-    }>()
-
+  // Pure render: compute per-agent stats + parent map from events. No side effects.
+  // Parent derivation: PostToolUse with toolName=Agent declares
+  // tool_response.agentId as a child of event.agentId. Server no longer
+  // tracks this; per spec Layer 3 derives hierarchy from events.
+  const { agentStats, parentMap } = useMemo(() => {
+    const stats = new Map<
+      string,
+      {
+        eventCount: number
+        firstEventAt: number
+        lastEventAt: number
+        lastStoppedAt: number // timestamp of last stop signal, 0 if never
+        cwd: string | null
+      }
+    >()
+    const parents = new Map<string, string>() // childAgentId -> parentAgentId
+    if (!events) return { agentStats: stats, parentMap: parents }
     const stopSubtypes = new Set(['Stop', 'SessionEnd', 'stop_hook_summary'])
-
     for (const e of events) {
-      let stats = agentStats.get(e.agentId)
-      if (!stats) {
-        stats = { eventCount: 0, firstEventAt: e.timestamp, lastEventAt: e.timestamp, lastStoppedAt: 0 }
-        agentStats.set(e.agentId, stats)
+      let s = stats.get(e.agentId)
+      if (!s) {
+        s = {
+          eventCount: 0,
+          firstEventAt: e.timestamp,
+          lastEventAt: e.timestamp,
+          lastStoppedAt: 0,
+          cwd: null,
+        }
+        stats.set(e.agentId, s)
       }
-      stats.eventCount++
-      if (e.timestamp < stats.firstEventAt) stats.firstEventAt = e.timestamp
-      if (e.timestamp > stats.lastEventAt) stats.lastEventAt = e.timestamp
-
-      // Stop signals for this agent's own events
-      if (stopSubtypes.has(e.subtype ?? '')) {
-        stats.lastStoppedAt = Math.max(stats.lastStoppedAt, e.timestamp)
+      const p = e.payload as Record<string, unknown> | null | undefined
+      if (!s.cwd && typeof (p as any)?.cwd === 'string') {
+        s.cwd = (p as any).cwd
       }
-
+      s.eventCount++
+      if (e.timestamp < s.firstEventAt) s.firstEventAt = e.timestamp
+      if (e.timestamp > s.lastEventAt) s.lastEventAt = e.timestamp
+      if (stopSubtypes.has(e.hookName ?? '')) {
+        s.lastStoppedAt = Math.max(s.lastStoppedAt, e.timestamp)
+      }
       // SubagentStop targets the agent ID in the payload, not the event's agentId
-      if (e.subtype === 'SubagentStop') {
-        const targetId = (e.payload as any)?.agent_id
+      if (e.hookName === 'SubagentStop') {
+        const targetId = (p as any)?.agent_id
         if (targetId) {
-          const targetStats = agentStats.get(targetId)
-          if (targetStats) {
-            targetStats.lastStoppedAt = Math.max(targetStats.lastStoppedAt, e.timestamp)
+          const target = stats.get(targetId)
+          if (target) target.lastStoppedAt = Math.max(target.lastStoppedAt, e.timestamp)
+        }
+      }
+      // Layer 3 hierarchy: PostToolUse:Agent declares tool_response.agentId
+      // as a child of event.agentId. First-write wins (a child shouldn't
+      // be re-parented mid-session under Claude Code semantics).
+      if (e.hookName === 'PostToolUse') {
+        const toolName = (p as any)?.tool_name
+        if (toolName === 'Agent') {
+          const childId = (p as any)?.tool_response?.agentId
+          if (typeof childId === 'string' && childId !== e.agentId && !parents.has(childId)) {
+            parents.set(childId, e.agentId)
           }
         }
       }
     }
+    return { agentStats: stats, parentMap: parents }
+  }, [events])
 
-    // Server metadata lookup
+  // Side effect: for every agentId seen in events but not present in
+  // serverAgents, fetch the metadata and patch it into the ['agents',
+  // sessionId] cache.
+  //
+  // Gate on `serverAgents !== undefined` so we don't fire one
+  // /api/agents/:id call per event-derived agent before the bulk
+  // /api/sessions/:id/agents response has even returned. Without this,
+  // a session with N agents that received events before the bulk fetch
+  // completed could trigger N individual lazy-fetches that the bulk
+  // response would have covered.
+  useEffect(() => {
+    if (!sessionId || agentStats.size === 0) return
+    if (serverAgents === undefined) return // wait for the bulk fetch
+    const serverIds = new Set<string>()
+    for (const a of serverAgents) serverIds.add(a.id)
+    for (const agentId of agentStats.keys()) {
+      if (serverIds.has(agentId)) continue
+      if (pendingFetches.has(agentId)) continue
+      pendingFetches.add(agentId)
+      api
+        .getAgent(agentId)
+        .then((agent) => {
+          queryClient.setQueryData<ServerAgent[]>(['agents', sessionId], (old) => {
+            if (!old) return [agent]
+            if (old.some((a) => a.id === agent.id)) {
+              return old.map((a) => (a.id === agent.id ? agent : a))
+            }
+            return [...old, agent]
+          })
+        })
+        .catch(() => {})
+    }
+  }, [agentStats, serverAgents, sessionId, queryClient])
+
+  // Pure render: merge event-derived stats with server metadata.
+  // parentAgentId is purely Layer 3 derivation (from PostToolUse:Agent
+  // events), NOT a server field — the agents table dropped that column
+  // per spec.
+  //
+  // Parent derivation precedence:
+  // 1. Explicit: PostToolUse:Agent declared this agent as a child of
+  //    event.agentId.
+  // 2. Default: any non-root agent (id !== sessionId) falls back to the
+  //    session root. Covers subagents that only emit SubagentStop with
+  //    no upstream PostToolUse:Agent (the common case for older sessions
+  //    or subagents spawned via paths the Agent tool doesn't cover).
+  // 3. Root: id === sessionId → null (no parent).
+  return useMemo(() => {
     const serverMap = new Map<string, ServerAgent>()
-    serverAgents?.forEach((a) => serverMap.set(a.id, a))
-
-    // Merge: for every agent seen in events, create a full Agent
+    if (serverAgents) for (const a of serverAgents) serverMap.set(a.id, a)
     const result: Agent[] = []
-    for (const [agentId, stats] of agentStats) {
+    for (const [agentId, s] of agentStats) {
       const server = serverMap.get(agentId)
-
-      // Fetch metadata for agents we haven't seen from the server yet
-      if (!server && !pendingFetches.has(agentId)) {
-        pendingFetches.add(agentId)
-        api.getAgent(agentId).then((agent) => {
-          queryClient.setQueryData<ServerAgent[]>(
-            ['agents', sessionId],
-            (old) => {
-              if (!old) return [agent]
-              if (old.some((a) => a.id === agent.id)) {
-                return old.map((a) => a.id === agent.id ? agent : a)
-              }
-              return [...old, agent]
-            },
-          )
-        }).catch(() => {})
+      let parentAgentId: string | null = parentMap.get(agentId) ?? null
+      if (!parentAgentId && sessionId && agentId !== sessionId) {
+        parentAgentId = sessionId
       }
-
       result.push({
         id: agentId,
         sessionId: sessionId || '',
-        parentAgentId: server?.parentAgentId ?? null,
+        parentAgentId,
         description: server?.description ?? null,
         name: server?.name ?? null,
         agentType: server?.agentType ?? null,
+        agentClass: server?.agentClass ?? null,
         // Agent is stopped if the last stop signal came after or at the last activity
-        status: stats.lastStoppedAt >= stats.lastEventAt ? 'stopped' : 'active',
-        eventCount: stats.eventCount,
-        firstEventAt: stats.firstEventAt,
-        lastEventAt: stats.lastEventAt,
+        status: s.lastStoppedAt >= s.lastEventAt ? 'stopped' : 'active',
+        eventCount: s.eventCount,
+        firstEventAt: s.firstEventAt,
+        lastEventAt: s.lastEventAt,
+        cwd: s.cwd,
       })
     }
-
     return result
-  }, [events, serverAgents, sessionId, queryClient])
+  }, [agentStats, parentMap, serverAgents, sessionId])
 }

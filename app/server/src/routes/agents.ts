@@ -1,75 +1,63 @@
 // app/server/src/routes/agents.ts
 import { Hono } from 'hono'
-import type { EventStore } from '../storage/types'
-import type { ParsedEvent } from '../types'
-import { config } from '../config'
+import type { EventStore, AgentPatch } from '../storage/types'
+import { apiError } from '../errors'
 
 type Env = { Variables: { store: EventStore } }
 
-const LOG_LEVEL = config.logLevel
-
 const router = new Hono<Env>()
 
-// GET /agents/:id/events
-router.get('/agents/:id/events', async (c) => {
-  const store = c.get('store')
-  const agentId = decodeURIComponent(c.req.param('id'))
-  const rows = await store.getEventsForAgent(agentId)
-  const events: ParsedEvent[] = rows.map((r) => ({
-    id: r.id,
-    agentId: r.agent_id,
-    sessionId: r.session_id,
-    type: r.type,
-    subtype: r.subtype,
-    toolName: r.tool_name,
-    toolUseId: r.tool_use_id || null,
-    status: r.status || 'pending',
-    timestamp: r.timestamp,
-    payload: JSON.parse(r.payload),
-  }))
-  return c.json(events)
-})
+function rowToAgent(row: any) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    agentType: row.agent_type ?? null,
+    agentClass: row.agent_class ?? null,
+  }
+}
 
 // GET /agents/:id
 router.get('/agents/:id', async (c) => {
   const store = c.get('store')
   const agentId = decodeURIComponent(c.req.param('id'))
   const row = await store.getAgentById(agentId)
-  if (!row) return c.json({ error: 'Agent not found' }, 404)
-  return c.json({
-    id: row.id,
-    sessionId: row.session_id,
-    parentAgentId: row.parent_agent_id,
-    name: row.name,
-    description: row.description,
-    agentType: row.agent_type || null,
-  })
+  if (!row) return apiError(c, 404, 'Agent not found')
+  return c.json(rowToAgent(row))
 })
 
-// POST /agents/:id/metadata
-router.post('/agents/:id/metadata', async (c) => {
+// PATCH /agents/:id — Layer 3 patch path. Accepts a partial body of
+// { name?, description?, agent_type? }. Silently ignores `id`,
+// `agent_class`, and any unrecognized fields. See spec
+// §"REST /api/agents/:id (PATCH)".
+router.patch('/agents/:id', async (c) => {
   const store = c.get('store')
+  const agentId = decodeURIComponent(c.req.param('id'))
 
+  let body: Record<string, unknown>
   try {
-    const agentIdParam = decodeURIComponent(c.req.param('id'))
-    const data = (await c.req.json()) as Record<string, unknown>
-
-    if (data.name && typeof data.name === 'string') {
-      await store.updateAgentName(agentIdParam, data.name)
-
-      if (LOG_LEVEL === 'debug') {
-        console.log(`[METADATA] Agent ${agentIdParam.slice(0, 8)} name: ${data.name}`)
-      }
-    }
-
-    if (data.agentType && typeof data.agentType === 'string') {
-      await store.updateAgentType(agentIdParam, data.agentType)
-    }
-
-    return c.json({ ok: true })
+    body = (await c.req.json()) as Record<string, unknown>
   } catch {
-    return c.json({ error: 'Invalid request' }, 400)
+    return apiError(c, 400, 'Invalid JSON body')
   }
+  if (!body || typeof body !== 'object') {
+    return apiError(c, 400, 'Request body must be an object')
+  }
+
+  const patch: AgentPatch = {}
+  if ('name' in body) patch.name = coerceNullableString(body.name)
+  if ('description' in body) patch.description = coerceNullableString(body.description)
+  if ('agent_type' in body) patch.agent_type = coerceNullableString(body.agent_type)
+  // `id` and `agent_class` and any other keys are silently ignored.
+
+  const updated = await store.patchAgent(agentId, patch)
+  if (!updated) return apiError(c, 404, 'Agent not found')
+  return c.json(rowToAgent(updated))
 })
+
+function coerceNullableString(v: unknown): string | null {
+  if (v == null) return null
+  return String(v)
+}
 
 export default router

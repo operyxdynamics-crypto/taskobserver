@@ -1,7 +1,7 @@
 # Agents Observe
 # Usage: just <recipe>
 #
-# AGENTS_OBSERVE_SERVER_PORT & AGENTS_OBSERVE_CLIENT_PORT are read from .env
+# AGENTS_OBSERVE_SERVER_PORT & AGENTS_OBSERVE_DEV_CLIENT_PORT are read from .env
 # Allows for overriding the default ports
 # Server port is used for both local dev & docker starts
 # Client port is only for local dev
@@ -11,7 +11,7 @@ set export := true
 set quiet := true
 
 port := env("AGENTS_OBSERVE_SERVER_PORT", "4981")
-dev_client_port := env("AGENTS_OBSERVE_CLIENT_PORT", "5174")
+dev_client_port := env("AGENTS_OBSERVE_DEV_CLIENT_PORT", "5174")
 project_root := justfile_directory()
 server := project_root / "app" / "server"
 client := project_root / "app" / "client"
@@ -27,62 +27,32 @@ default:
 build:
     docker build -t agents-observe:local .
 
-# Start production containers (detached)
+# Start server (same path as plugin MCP)
 start:
-    @mkdir -p {{ project_root }}/data
-    @docker compose down >/dev/null 2>&1 || true
-    docker compose up -d --build
-    @echo ""
-    @echo "Waiting for server..."
-    @for i in $(seq 1 15); do \
-      if curl -sf http://localhost:{{ port }}/api/health >/dev/null 2>&1; then \
-        echo "Ready: http://localhost:{{ port }}"; \
-        break; \
-      fi; \
-      sleep 1; \
-    done
+    node {{ cli_script }} start
     @just open
 
-# Stop containers
-stop:
-    docker compose down
+# Start the server locally without docker
+start-local:
+    npm run start
 
-# Restart containers
-restart: stop start
+# Stop server
+stop:
+    node {{ cli_script }} stop
+
+# Restart server
+restart:
+    node {{ cli_script }} restart
 
 # View container logs (follow)
 logs:
-    docker compose logs -f
+    node {{ cli_script }} logs -f
 
 # ─── Development ─────────────────────────────────────────
 
-# Start server + client in dev mode (hot reload)
+# Start local server + client in dev mode (hot reload)
 dev:
-    #!/usr/bin/env bash
-    echo "Starting dev server + client..."
-    echo "Server: http://localhost:{{ port }}"
-    echo "Client: http://localhost:{{ dev_client_port }} (Vite dev)"
-    echo ""
-    cd {{ server }} && npm run dev &
-    pid1=$!
-    cd {{ client }} && npm run dev &
-    pid2=$!
-    trap 'kill $pid1 $pid2 2>/dev/null; wait $pid1 $pid2 2>/dev/null; exit 0' INT TERM
-    sleep 1
-    just open {{ dev_client_port }}
-    wait
-
-# Start only the server (dev mode with hot reload)
-dev-server:
-    cd {{ server }} && npm run dev
-
-# Start only the client (Vite dev server)
-dev-client:
-    cd {{ client }} && npm run dev
-
-# Build the client for production - not needed if using docker
-dev-client-build:
-    cd {{ client }} && npm run build
+    AGENTS_OBSERVE_RUNTIME=dev AGENTS_OBSERVE_SHUTDOWN_DELAY_MS=${AGENTS_OBSERVE_SHUTDOWN_DELAY_MS:-0} node {{ project_root }}/start.mjs --skip-install
 
 # ─── Testing ────────────────────────────────────────────
 
@@ -93,28 +63,16 @@ test:
 # Send a test event to the server
 test-event:
     @echo '{"session_id":"test-1234","hook_event_name":"SessionStart","cwd":"/tmp","source":"new"}' \
-      | AGENTS_OBSERVE_PROJECT_NAME=test-project node {{ project_root }}/hooks/scripts/observe_cli.mjs
+      | AGENTS_OBSERVE_PROJECT_NAME=test-project node {{ project_root }}/hooks/scripts/observe_cli.mjs hook
     @echo "Event sent"
 
 # ─── Database ────────────────────────────────────────────
 
-# Delete the events database
+# Delete the events database (stops server, deletes, restarts)
 db-reset:
-    rm -f {{ project_root }}/data/observe.db {{ project_root }}/data/observe.db-wal {{ project_root }}/data/observe.db-shm
-    @echo "Database reset"
+    node {{ cli_script }} db-reset
 
 # ─── Utilities ───────────────────────────────────────────
-
-# Generate hooks config for a project's .claude/settings.json
-setup-hooks project_slug:
-    #!/usr/bin/env bash
-    hook_script="{{ cli_script }}"
-    sed \
-      -e "s|__PROJECT_SLUG__|{{ project_slug }}|g" \
-      -e "s|__HOOK_SCRIPT__|${hook_script}|g" \
-      "{{ project_root }}/settings.template.json"
-    echo ""
-    echo "Copy the above JSON into your project's .claude/settings.json"
 
 # Check server health
 health:
@@ -128,10 +86,19 @@ cli *args:
 open port=port:
     open http://localhost:{{ port }}
 
+# Run all tests + format (run before every commit)
+check:
+    npm test
+    npm run fmt
+    cd app/client && npm install && npm run build
+
+# Show client bundle size visualizer in browser
+bundle-visualizer:
+    cd app/client && npx vite-bundle-visualizer
+
 # Format all source files
 fmt:
-    cd {{ server }} && npm run fmt
-    cd {{ client }} && npm run fmt
+    npm run fmt
 
 # Tag and push a release (bumps versions, tests, builds, tags, pushes)
 release version:

@@ -26,6 +26,16 @@ vi.mock('@/hooks/use-sessions', () => ({
   useSessions: () => ({ data: mockSessions }),
 }))
 
+const mockUnassignedSessions: Session[] = []
+vi.mock('@/hooks/use-unassigned-sessions', () => ({
+  useUnassignedSessions: () => mockUnassignedSessions,
+}))
+
+function setMockUnassignedSessions(sessions: Session[]) {
+  mockUnassignedSessions.length = 0
+  mockUnassignedSessions.push(...sessions)
+}
+
 const mockUpdateSessionSlug = vi.fn((_id: string, _slug: string) => Promise.resolve({ ok: true }))
 const mockRenameProject = vi.fn((_id: number, _name: string) => Promise.resolve({ ok: true }))
 
@@ -57,7 +67,8 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     startedAt: Date.now() - 60000,
     stoppedAt: null,
     metadata: null,
-    eventCount: 5,
+    lastActivity: null,
+    agentClasses: [],
     ...overrides,
   }
 }
@@ -65,6 +76,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
 beforeEach(() => {
   mockProjects.length = 0
   mockSessions.length = 0
+  mockUnassignedSessions.length = 0
   mockUpdateSessionSlug.mockClear()
   mockRenameProject.mockClear()
 
@@ -81,7 +93,7 @@ beforeEach(() => {
   })
 })
 
-describe('ProjectList - Session rename', () => {
+describe('ProjectList - Session edit', () => {
   it('should render a pencil edit icon on session items', () => {
     renderWithProviders(<ProjectList collapsed={false} />)
 
@@ -89,91 +101,13 @@ describe('ProjectList - Session rename', () => {
     expect(editIcon).toBeInTheDocument()
   })
 
-  it('should enter edit mode when pencil icon is clicked', () => {
+  it('should open the session edit modal when pencil icon is clicked', () => {
     renderWithProviders(<ProjectList collapsed={false} />)
 
     const editIcon = screen.getByTestId('edit-session-sess-1')
     fireEvent.click(editIcon)
 
-    const input = screen.getByDisplayValue('my-session')
-    expect(input).toBeInTheDocument()
-    expect(input.tagName).toBe('INPUT')
-  })
-
-  it('should use truncated id as default edit value when session has no slug', () => {
-    setMockSessions([makeSession({ slug: null })])
-
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-session-sess-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('sess-1')
-    expect(input).toBeInTheDocument()
-  })
-
-  it('should save the new slug when Enter is pressed', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-session-sess-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('my-session')
-    fireEvent.change(input, { target: { value: 'renamed-session' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    await waitFor(() => {
-      expect(mockUpdateSessionSlug).toHaveBeenCalledWith('sess-1', 'renamed-session')
-    })
-  })
-
-  it('should cancel editing when Escape is pressed without saving', () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-session-sess-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('my-session')
-    fireEvent.change(input, { target: { value: 'renamed-session' } })
-    fireEvent.keyDown(input, { key: 'Escape' })
-
-    // Should exit edit mode
-    expect(screen.queryByDisplayValue('renamed-session')).not.toBeInTheDocument()
-    // Should NOT have called the API
-    expect(mockUpdateSessionSlug).not.toHaveBeenCalled()
-  })
-
-  it('should save the slug on blur', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-session-sess-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('my-session')
-    fireEvent.change(input, { target: { value: 'blur-saved' } })
-    fireEvent.blur(input)
-
-    await waitFor(() => {
-      expect(mockUpdateSessionSlug).toHaveBeenCalledWith('sess-1', 'blur-saved')
-    })
-  })
-
-  it('should not call API when saving an empty slug', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-session-sess-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('my-session')
-    fireEvent.change(input, { target: { value: '  ' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    // Give it time to process
-    await waitFor(() => {
-      expect(screen.queryByDisplayValue('  ')).not.toBeInTheDocument()
-    })
-
-    expect(mockUpdateSessionSlug).not.toHaveBeenCalled()
+    expect(useUIStore.getState().editingSessionId).toBe('sess-1')
   })
 
   it('should not trigger session selection when clicking the pencil icon', () => {
@@ -188,7 +122,7 @@ describe('ProjectList - Session rename', () => {
   })
 })
 
-describe('ProjectList - Project rename', () => {
+describe('ProjectList - Project edit modal', () => {
   it('should render a pencil edit icon on project items', () => {
     renderWithProviders(<ProjectList collapsed={false} />)
 
@@ -206,76 +140,15 @@ describe('ProjectList - Project rename', () => {
     expect(screen.getByText('Test Project')).toBeInTheDocument()
   })
 
-  it('should enter edit mode when project pencil icon is clicked', () => {
+  it('should open project modal when pencil icon is clicked', async () => {
     renderWithProviders(<ProjectList collapsed={false} />)
 
     const editIcon = screen.getByTestId('edit-project-1')
     fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('Test Project')
-    expect(input).toBeInTheDocument()
-    expect(input.tagName).toBe('INPUT')
-  })
-
-  it('should save the name when Enter is pressed', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-project-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('Test Project')
-    fireEvent.change(input, { target: { value: 'Renamed Project' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
 
     await waitFor(() => {
-      expect(mockRenameProject).toHaveBeenCalledWith(1, 'Renamed Project')
+      expect(screen.getByRole('dialog')).toBeInTheDocument()
     })
-  })
-
-  it('should cancel editing when Escape is pressed without saving', () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-project-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('Test Project')
-    fireEvent.change(input, { target: { value: 'Renamed Project' } })
-    fireEvent.keyDown(input, { key: 'Escape' })
-
-    expect(screen.queryByDisplayValue('Renamed Project')).not.toBeInTheDocument()
-    expect(mockRenameProject).not.toHaveBeenCalled()
-  })
-
-  it('should save the name on blur', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-project-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('Test Project')
-    fireEvent.change(input, { target: { value: 'Blur Saved' } })
-    fireEvent.blur(input)
-
-    await waitFor(() => {
-      expect(mockRenameProject).toHaveBeenCalledWith(1, 'Blur Saved')
-    })
-  })
-
-  it('should not call API when saving an empty name', async () => {
-    renderWithProviders(<ProjectList collapsed={false} />)
-
-    const editIcon = screen.getByTestId('edit-project-1')
-    fireEvent.click(editIcon)
-
-    const input = screen.getByDisplayValue('Test Project')
-    fireEvent.change(input, { target: { value: '  ' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    await waitFor(() => {
-      expect(screen.queryByDisplayValue('  ')).not.toBeInTheDocument()
-    })
-
-    expect(mockRenameProject).not.toHaveBeenCalled()
   })
 
   it('should not toggle project expand/collapse when clicking the pencil icon', () => {
@@ -288,5 +161,65 @@ describe('ProjectList - Project rename', () => {
     // Should still be expanded (selectedProjectId should not have changed)
     const state = useUIStore.getState()
     expect(state.selectedProjectId).toBe(1)
+  })
+})
+
+describe('ProjectList - Unassigned bucket', () => {
+  it('does not render the Unassigned bucket when there are no null-project sessions', () => {
+    setMockProjects([{ id: 1, slug: 'p', name: 'P', createdAt: Date.now(), sessionCount: 0 }])
+    setMockUnassignedSessions([])
+    renderWithProviders(<ProjectList collapsed={false} />)
+    expect(screen.queryByTestId('unassigned-bucket')).not.toBeInTheDocument()
+    expect(screen.queryByText('Unassigned')).not.toBeInTheDocument()
+  })
+
+  it('renders the Unassigned bucket when at least one null-project session exists', () => {
+    setMockProjects([{ id: 1, slug: 'p', name: 'P', createdAt: Date.now(), sessionCount: 0 }])
+    setMockUnassignedSessions([
+      makeSession({ id: 'sess-orphan-1', projectId: null, slug: 'orphan-1' }),
+    ])
+    renderWithProviders(<ProjectList collapsed={false} />)
+    expect(screen.getByTestId('unassigned-bucket')).toBeInTheDocument()
+    expect(screen.getByText('Unassigned')).toBeInTheDocument()
+    // Session is rendered inside (default expanded)
+    expect(screen.getByText('orphan-1')).toBeInTheDocument()
+  })
+
+  it('renders even when there are zero real projects (only unassigned sessions exist)', () => {
+    setMockProjects([])
+    setMockUnassignedSessions([
+      makeSession({ id: 'sess-orphan-1', projectId: null, slug: 'orphan-1' }),
+    ])
+    renderWithProviders(<ProjectList collapsed={false} />)
+    expect(screen.getByTestId('unassigned-bucket')).toBeInTheDocument()
+  })
+
+  it('toggles collapse/expand when the bucket header is clicked', () => {
+    setMockProjects([{ id: 1, slug: 'p', name: 'P', createdAt: Date.now(), sessionCount: 0 }])
+    setMockUnassignedSessions([
+      makeSession({ id: 'sess-orphan-1', projectId: null, slug: 'orphan-1' }),
+    ])
+    renderWithProviders(<ProjectList collapsed={false} />)
+    // Default expanded — session is visible
+    expect(screen.getByText('orphan-1')).toBeInTheDocument()
+    // Click the bucket header to collapse
+    const bucket = screen.getByTestId('unassigned-bucket')
+    const header = bucket.querySelector('[role="button"]') as HTMLElement
+    fireEvent.click(header)
+    expect(screen.queryByText('orphan-1')).not.toBeInTheDocument()
+    // Click again to re-expand
+    fireEvent.click(header)
+    expect(screen.getByText('orphan-1')).toBeInTheDocument()
+  })
+
+  it('opens the SessionEditModal when the pencil icon on an unassigned session is clicked', () => {
+    setMockProjects([{ id: 1, slug: 'p', name: 'P', createdAt: Date.now(), sessionCount: 0 }])
+    setMockUnassignedSessions([
+      makeSession({ id: 'sess-orphan-1', projectId: null, slug: 'orphan-1' }),
+    ])
+    renderWithProviders(<ProjectList collapsed={false} />)
+    const editIcon = screen.getByTestId('edit-session-sess-orphan-1')
+    fireEvent.click(editIcon)
+    expect(useUIStore.getState().editingSessionId).toBe('sess-orphan-1')
   })
 })

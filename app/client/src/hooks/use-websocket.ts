@@ -1,20 +1,59 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
-import { API_BASE } from '@/config/api'
-import type { WSMessage, WSClientMessage, ParsedEvent } from '@/types'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { getServerHealth } from '@/lib/server-health'
+import type { WSMessage, WSClientMessage, ParsedEvent, Session, RecentSession } from '@/types'
+import { pushNotification, clearNotification } from '@/components/sidebar/notification-indicator'
+import { useUIStore } from '@/stores/ui-store'
+import { useFilterStore } from '@/stores/filter-store'
+
+/** Patch the ['sessions', *] and ['recent-sessions', *] query caches so
+ *  that any row matching sessionId with status='ended' flips to 'active'.
+ *  Called from the activity WS handler to close the gap between a ping
+ *  arriving and the next sessions refetch. */
+/**
+ * On an activity ping, clear `stoppedAt` for the session in any cached
+ * sessions list — the activity is fresh evidence the session has come
+ * back to life. The status field this used to bump is gone (Phase 5
+ * dropped it in favor of deriving from `stoppedAt`); now we only patch
+ * when the session was actually stopped, otherwise it's a no-op.
+ */
+function markSessionActiveInCache(queryClient: QueryClient, sessionId: string): void {
+  queryClient.setQueriesData<Session[]>({ queryKey: ['sessions'] }, (old) => {
+    if (!old) return old
+    let changed = false
+    const next = old.map((s) => {
+      if (s.id === sessionId && s.stoppedAt != null) {
+        changed = true
+        return { ...s, stoppedAt: null }
+      }
+      return s
+    })
+    return changed ? next : old
+  })
+  queryClient.setQueriesData<RecentSession[]>({ queryKey: ['recent-sessions'] }, (old) => {
+    if (!old) return old
+    let changed = false
+    const next = old.map((s) => {
+      if (s.id === sessionId && s.stoppedAt != null) {
+        changed = true
+        return { ...s, stoppedAt: null }
+      }
+      return s
+    })
+    return changed ? next : old
+  })
+}
 
 const WS_URL = `ws://${window.location.host}/api/events/stream`
 
-// Fetch log level from server once on module load
+// Fetch log level from server once on module load. Shares the page-
+// wide /api/health fetch with the version footer + settings modal.
 let logLevel: 'debug' | 'trace' | 'none' = 'none'
-fetch(`${API_BASE}/health`)
-  .then((r) => r.json())
-  .then((data) => {
-    const level = (data.logLevel || '').toLowerCase()
-    if (level === 'trace') logLevel = 'trace'
-    else if (level === 'debug') logLevel = 'debug'
-  })
-  .catch(() => {})
+getServerHealth().then((data) => {
+  const level = (data?.logLevel || '').toLowerCase()
+  if (level === 'trace') logLevel = 'trace'
+  else if (level === 'debug') logLevel = 'debug'
+})
 
 export function useWebSocket(sessionId: string | null) {
   const queryClient = useQueryClient()
@@ -45,33 +84,124 @@ export function useWebSocket(sessionId: string | null) {
         console.log('[WS] Unsubscribed (no session selected)')
       }
     }
+    // Drop any pending buffered events from the previous session — they'd
+    // otherwise be written to the new session's cache when the next flush runs.
+    eventBufferRef.current = []
   }, [sessionId, connected, sendMessage])
 
-  const handleMessage = useCallback((msg: WSMessage) => {
-    if (msg.type === 'event') {
-      const event = msg.data as ParsedEvent
-      const currentSessionId = sessionIdRef.current
-      if (currentSessionId && event.sessionId === currentSessionId) {
-        queryClient.setQueryData<ParsedEvent[]>(
-          ['events', currentSessionId],
-          (old) => old ? [...old, event] : [event],
-        )
-        if (logLevel === 'trace') {
-          console.debug(`[WS] Event appended: ${event.type}/${event.subtype}${event.toolName ? ` tool:${event.toolName}` : ''}`)
-        }
-      }
-    } else if (msg.type === 'session_update') {
-      queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      if (logLevel === 'trace') {
-        console.debug('[WS] Session update → invalidating sessions cache')
-      }
-    } else if (msg.type === 'project_update') {
-      queryClient.invalidateQueries({ queryKey: ['projects'] })
-      if (logLevel === 'trace') {
-        console.debug('[WS] Project update → invalidating projects cache')
-      }
+  // Batch incoming events to avoid O(N) array copies per event.
+  // Events accumulate in a buffer and flush to the cache every 100ms.
+  const eventBufferRef = useRef<ParsedEvent[]>([])
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
+
+  const flushEventBuffer = useCallback(() => {
+    const buffer = eventBufferRef.current
+    if (buffer.length === 0) return
+    eventBufferRef.current = []
+    const currentSessionId = sessionIdRef.current
+    if (!currentSessionId) return
+    queryClient.setQueryData<ParsedEvent[]>(['events', currentSessionId], (old) =>
+      old ? [...old, ...buffer] : [...buffer],
+    )
+    if (logLevel === 'trace') {
+      console.debug(`[WS] Flushed ${buffer.length} events to cache`)
     }
   }, [queryClient])
+
+  const handleMessage = useCallback(
+    (msg: WSMessage) => {
+      if (msg.type === 'event') {
+        // Reshape WS broadcast into the canonical client `ParsedEvent`.
+        // The server may emit either camelCase fields (`agentId`,
+        // `hookName`) or the spec-canonical snake_case (`agent_id`,
+        // `hook_name`) — accept both.
+        const wire = msg.data
+        const sessionId = wire.sessionId ?? wire.session_id ?? sessionIdRef.current ?? ''
+        const event: ParsedEvent = {
+          id: wire.id,
+          timestamp: wire.timestamp,
+          agentId: (wire.agentId ?? wire.agent_id ?? '') as string,
+          sessionId,
+          hookName: (wire.hookName ?? wire.hook_name ?? '') as string,
+          payload: wire.payload,
+          cwd: wire.cwd ?? null,
+          _meta: wire._meta ?? null,
+        }
+        const currentSessionId = sessionIdRef.current
+        if (currentSessionId && event.sessionId === currentSessionId) {
+          eventBufferRef.current.push(event)
+          if (!flushTimerRef.current) {
+            // Adaptive flush interval: fast for small sessions, slower for large
+            // ones to avoid O(n) recomputation storms every 100ms on 10k+ events.
+            const cacheSize =
+              queryClient.getQueryData<ParsedEvent[]>(['events', currentSessionId])?.length ?? 0
+            const flushMs = cacheSize > 5000 ? 1000 : cacheSize > 1000 ? 500 : 100
+            flushTimerRef.current = setTimeout(() => {
+              flushTimerRef.current = undefined
+              flushEventBuffer()
+            }, flushMs)
+          }
+          if (logLevel === 'trace') {
+            console.debug(`[WS] Event buffered: ${event.hookName}`)
+          }
+        }
+      } else if (msg.type === 'session_update') {
+        queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        // recent-sessions and unassigned-sessions have separate cache
+        // key prefixes; invalidate explicitly so the home page + sidebar
+        // Unassigned bucket pick up new / changed sessions without
+        // needing a polling timer.
+        queryClient.invalidateQueries({ queryKey: ['recent-sessions'] })
+        queryClient.invalidateQueries({ queryKey: ['unassigned-sessions'] })
+        // Only invalidate the specific session that changed, not all ['session', *] queries
+        const sessionData = msg.data as { id?: string }
+        if (sessionData.id) {
+          queryClient.invalidateQueries({ queryKey: ['session', sessionData.id] })
+        }
+        if (logLevel === 'trace') {
+          console.debug(
+            `[WS] Session update → invalidating sessions + session ${sessionData.id?.slice(0, 8) ?? '?'}`,
+          )
+        }
+      } else if (msg.type === 'project_update') {
+        queryClient.invalidateQueries({ queryKey: ['projects'] })
+        // Project changes (rename, slug edit, deletion) can affect
+        // sessions' projectName / projectSlug fields shown in the
+        // recent-sessions response too.
+        queryClient.invalidateQueries({ queryKey: ['recent-sessions'] })
+        if (logLevel === 'trace') {
+          console.debug('[WS] Project update → invalidating projects')
+        }
+      } else if (msg.type === 'notification') {
+        const { sessionId, projectId, ts } = msg.data
+        pushNotification({ sessionId, projectId, ts })
+        if (logLevel === 'trace') {
+          console.debug(`[WS] Notification → session ${sessionId.slice(0, 8)}`)
+        }
+      } else if (msg.type === 'notification_clear') {
+        const { sessionId, ts } = msg.data
+        clearNotification(sessionId, ts)
+      } else if (msg.type === 'activity') {
+        const { sessionId, projectId } = msg.data
+        useUIStore.getState().pulseSession(sessionId, projectId)
+        // Flip any cached Session rows for this session to 'active'.
+        // Covers the gap where a ping arrives for a session that the
+        // most recent /sessions fetch still has marked 'ended'. Next
+        // refetch re-syncs from the server, so this is client-side
+        // only and non-destructive.
+        markSessionActiveInCache(queryClient, sessionId)
+      } else if (msg.type === 'filter:created') {
+        useFilterStore.getState().upsertFromBroadcast(msg.filter)
+      } else if (msg.type === 'filter:updated') {
+        useFilterStore.getState().upsertFromBroadcast(msg.filter)
+      } else if (msg.type === 'filter:deleted') {
+        useFilterStore.getState().removeFromBroadcast(msg.id)
+      } else if (msg.type === 'filter:bulk-changed') {
+        void useFilterStore.getState().bulkChangedFromBroadcast()
+      }
+    },
+    [queryClient],
+  )
 
   useEffect(() => {
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
@@ -124,10 +254,15 @@ export function useWebSocket(sessionId: string | null) {
       }
     }
 
+    // Kick off initial filter load — independent of WS connection.
+    void useFilterStore.getState().load()
+
     connectWs()
 
     return () => {
       clearTimeout(reconnectTimeoutRef.current)
+      clearTimeout(flushTimerRef.current)
+      flushEventBuffer()
       wsRef.current?.close()
       wsRef.current = null
     }

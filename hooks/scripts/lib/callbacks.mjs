@@ -1,46 +1,31 @@
-import { readFileSync } from 'node:fs'
 import { postJson } from './http.mjs'
+import { AGENT_LIBS } from './agents/index.mjs'
 
 /* Array of all available callbacks */
-export const ALL_CALLBACK_HANDLERS = ['getSessionSlug']
+export const ALL_CALLBACK_HANDLERS = ['getSessionInfo']
 
 /* Callbacks are functions invoked by the server via requests in API server response */
 const callbackHandlers = {
   /**
-   * Looks up the session "slug" from claude's transcript jsonl file.
-   * Sends slug back to server to update the UI.
+   * Ask the agent-specific lib to extract session metadata (slug +
+   * git info) from the transcript jsonl. The server picks an agentClass
+   * and passes it in `args`; we dispatch to the matching module and
+   * post the result back to the callback URL.
+   *
+   * Contract: each agent's getSessionInfo returns
+   *   { slug: string|null, git: { branch: string|null, repository_url: string|null } }
+   * or null when it can't read the transcript at all.
    */
-  getSessionSlug({ transcript_path }, { log }) {
-    if (!transcript_path) {
-      log.debug('getSessionSlug: no transcript_path provided')
+  getSessionInfo(args, ctx) {
+    const agentClass = args.agentClass
+    const agent = agentClass ? AGENT_LIBS[agentClass] : null
+    if (!agent || typeof agent.getSessionInfo !== 'function') {
+      ctx.log.debug(
+        `getSessionInfo: no agent handler for agentClass="${agentClass ?? ''}"; skipping`,
+      )
       return null
     }
-    let content
-    try {
-      content = readFileSync(transcript_path, 'utf8')
-    } catch (err) {
-      log.warn(`getSessionSlug: cannot read transcript ${transcript_path}: ${err.message}`)
-      return null
-    }
-    let pos = 0
-    while (pos < content.length) {
-      const nextNewline = content.indexOf('\n', pos)
-      const end = nextNewline === -1 ? content.length : nextNewline
-      const line = content.slice(pos, end).trim()
-      pos = end + 1
-      if (!line || !line.includes('"slug"')) continue
-      try {
-        const entry = JSON.parse(line)
-        if (entry.slug) {
-          log.debug(`getSessionSlug: found slug="${entry.slug}"`)
-          return { slug: entry.slug }
-        }
-      } catch {
-        continue
-      }
-    }
-    log.debug(`getSessionSlug: no slug found in ${transcript_path}`)
-    return null
+    return agent.getSessionInfo(args, ctx)
   },
 }
 
@@ -61,33 +46,44 @@ export async function handleCallbackRequests(requests, { config, log }) {
   const allowedCallbacks = config.allowedCallbacks
 
   for (const req of requests) {
+    // Spec uses `name`; older test fixtures used `cmd`. Accept either.
+    const reqName = req.name ?? req.cmd
     log.trace(
-      `Callback request: cmd=${req.cmd} callback=${req.callback || 'none'} args=${JSON.stringify(
+      `Callback request: name=${reqName} callback=${req.callback || 'none'} args=${JSON.stringify(
         req.args || {},
       )}`,
     )
 
-    if (allowedCallbacks && !allowedCallbacks.has(req.cmd)) {
-      log.warn(`Blocked callback: ${req.cmd} (not in AGENTS_OBSERVE_ALLOW_LOCAL_CALLBACKS)`)
+    if (allowedCallbacks && !allowedCallbacks.has(reqName)) {
+      log.warn(`Blocked callback: ${reqName} (not in AGENTS_OBSERVE_ALLOW_LOCAL_CALLBACKS)`)
       continue
     }
 
-    const handler = callbackHandlers[req.cmd]
+    const handler = callbackHandlers[reqName]
 
     if (!handler) {
-      log.warn(`No handler for callback: ${req.cmd}`)
+      log.warn(`No handler for callback: ${reqName}`)
       continue
     }
 
     const result = handler(req.args || {}, { config, log })
 
-    log.debug(`Callback ${req.cmd} result: ${JSON.stringify(result)}`)
+    log.debug(`Callback ${reqName} result: ${JSON.stringify(result)}`)
 
     if (result && req.callback) {
+      // Mirror the request's agentClass + cwd into the response so the
+      // server doesn't need to re-look them up — this keeps the request
+      // and its response tightly coupled (the server processes exactly
+      // what this invocation reported, not whatever the db says now).
+      const payload = {
+        ...result,
+        agentClass: req.args?.agentClass ?? null,
+        cwd: req.args?.cwd ?? null,
+      }
       const callbackUrl = `${config.baseOrigin}${req.callback}`
       log.debug(`Posting callback response to ${callbackUrl}`)
 
-      const resp = await postJson(callbackUrl, result)
+      const resp = await postJson(callbackUrl, payload)
       log.trace(`Callback response status: ${resp.status}`)
     }
   }

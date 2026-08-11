@@ -1,26 +1,20 @@
-import { memo, useRef, useEffect, useCallback } from 'react'
+import { memo } from 'react'
 import { cn } from '@/lib/utils'
-import { getEventIcon, getEventColor } from '@/config/event-icons'
-import { getEventSummary } from '@/lib/event-summary'
 import { getAgentColorById } from '@/lib/agent-utils'
 import { AgentLabel } from '@/components/shared/agent-label'
+import { AgentRegistry } from '@/agents/registry'
+import { AgentClassIcon } from '@/components/shared/agent-class-icon'
 import { useUIStore } from '@/stores/ui-store'
-import { EventDetail } from './event-detail'
 import { Check, X, Loader } from 'lucide-react'
-import type { ParsedEvent, Agent } from '@/types'
-
-export interface SpawnInfo {
-  description?: string
-  prompt?: string
-}
+import type { EnrichedEvent, FrameworkDataApi } from '@/agents/types'
+import { resolveEventIcon, resolveEventColor } from '@/lib/event-icon-registry'
+import { useTimestampTooltip } from './timestamp-tooltip'
 
 interface EventRowProps {
-  event: ParsedEvent
-  agentMap: Map<string, Agent>
+  event: EnrichedEvent
+  dataApi: FrameworkDataApi
   agentColorMap: Map<string, number>
   showAgentLabel: boolean
-  spawnInfo?: SpawnInfo
-  onRowRef?: (id: number, el: HTMLDivElement | null) => void
 }
 
 function formatTime(ts: number): string {
@@ -32,163 +26,154 @@ function formatTime(ts: number): string {
   })
 }
 
-// Friendly display labels for subtypes
-const LABEL_MAP: Record<string, string> = {
-  UserPromptSubmit: 'Prompt',
-  stop_hook_summary: 'Stop',
-  StopFailure: 'Error',
-  SubagentStart: 'SubStart',
-  SubagentStop: 'SubStop',
-  SessionStart: 'Session',
-  SessionEnd: 'Session',
-  PostToolUseFailure: 'ToolErr',
-  PermissionRequest: 'Permit',
-  TaskCreated: 'Task',
-  TaskCompleted: 'Task',
-  TeammateIdle: 'Team',
-  InstructionsLoaded: 'Config',
-  ConfigChange: 'Config',
-  CwdChanged: 'CwdChg',
-  FileChanged: 'FileChg',
-  PreCompact: 'Compact',
-  PostCompact: 'Compact',
-  Elicitation: 'MCP',
-  ElicitationResult: 'MCP',
-  WorktreeCreate: 'Worktree',
-  WorktreeRemove: 'Worktree',
-}
+export const EventRow = memo(function EventRow({
+  event,
+  dataApi,
+  agentColorMap,
+  showAgentLabel,
+}: EventRowProps) {
+  const isExpanded = useUIStore((s) => s.expandedEventIds.has(event.id))
+  const isSelected = useUIStore((s) => s.selectedEventId === event.id)
+  const isFlashing = useUIStore((s) => s.flashingEventId === event.id)
+  const toggleExpandedEvent = useUIStore((s) => s.toggleExpandedEvent)
+  const setSelectedEventId = useUIStore((s) => s.setSelectedEventId)
+  const { show: showTimestampTooltip, hide: hideTimestampTooltip } = useTimestampTooltip()
 
-export const EventRow = memo(function EventRow({ event, agentMap, agentColorMap, showAgentLabel, spawnInfo, onRowRef }: EventRowProps) {
-  const { expandedEventIds, toggleExpandedEvent, scrollToEventId, setScrollToEventId, selectedEventId, setSelectedEventId, iconCustomizationVersion } =
-    useUIStore()
-  const isExpanded = expandedEventIds.has(event.id)
-  const isSelected = selectedEventId === event.id
-  const rowRef = useRef<HTMLDivElement>(null)
-
-  // Register this row's DOM element with the parent for scroll-to-selected
-  const combinedRef = useCallback((el: HTMLDivElement | null) => {
-    (rowRef as React.MutableRefObject<HTMLDivElement | null>).current = el
-    onRowRef?.(event.id, el)
-  }, [event.id, onRowRef])
-
-  const agent = agentMap.get(event.agentId)
+  const agent = dataApi.getAgent(event.agentId)
   const isSubagent = agent?.parentAgentId != null
-  const parentAgent = agent?.parentAgentId ? agentMap.get(agent.parentAgentId) : null
+  const parentAgent = agent?.parentAgentId ? dataApi.getAgent(agent.parentAgentId) : undefined
   const agentColors = getAgentColorById(event.agentId, agentColorMap)
-  const Icon = getEventIcon(event.subtype, event.toolName)
-  const { iconColor, customHex } = getEventColor(event.subtype, event.toolName)
 
-  const isTool = event.subtype === 'PreToolUse' || event.subtype === 'PostToolUse' || event.subtype === 'PostToolUseFailure'
-  const isFailure = event.subtype === 'PostToolUseFailure'
+  // Resolve icon and color at render time (not from enriched event) so
+  // icon customization changes propagate instantly without full reprocess.
+  // eslint-disable-next-line react-hooks/rules-of-hooks
+  useUIStore((s) => s.iconCustomizationVersion) // subscribe to trigger re-render
+
+  // Resolve the registration from the agent's class (falls back to default
+  // when unknown, or claude-code for legacy rows with null agentClass), then
+  // use its icon/color resolvers so each agent class controls its own rendering.
+  const registration = AgentRegistry.get(agent?.agentClass || 'claude-code')
+  const Icon = resolveEventIcon(event.iconId)
+  const { iconColor, customHex } = resolveEventColor(event.iconId)
+  const RowSummary = registration.RowSummary
+  const EventDetail = registration.EventDetail
+
+  const isFailure = event.status === 'failed'
   const isCompleted = event.status === 'completed'
-
-  const rawLabel = isTool ? 'Tool' : event.subtype || event.type
-  const displayLabel = LABEL_MAP[rawLabel] || rawLabel
-  const displaySummary = getEventSummary(event)
-
-  useEffect(() => {
-    if (scrollToEventId === event.id && rowRef.current) {
-      const el = rowRef.current
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      setScrollToEventId(null)
-
-      // Flash after scroll completes — use IntersectionObserver to detect visibility
-      const observer = new IntersectionObserver(
-        ([entry]) => {
-          if (entry.isIntersecting) {
-            observer.disconnect()
-            el.classList.add('animate-[flash-ring_0.4s_ease-in-out_3]')
-            el.addEventListener('animationend', () => {
-              el.classList.remove('animate-[flash-ring_0.4s_ease-in-out_3]')
-            }, { once: true })
-          }
-        },
-        { threshold: 0.5 },
-      )
-      observer.observe(el)
-      // Fallback: disconnect after 5s in case scroll never brings it into view
-      setTimeout(() => observer.disconnect(), 5000)
-    }
-  }, [scrollToEventId, event.id, setScrollToEventId])
+  const isPending = event.status === 'pending' || event.status === 'running'
+  const showStatus = isFailure || isCompleted || isPending
 
   const handleRowClick = (e: React.MouseEvent) => {
-    // Middle-click or ctrl/meta+click: select/deselect the row
     if (e.button === 1 || e.ctrlKey || e.metaKey) {
       e.preventDefault()
       setSelectedEventId(isSelected ? null : event.id)
       return
     }
-    // Normal click: toggle expand
     toggleExpandedEvent(event.id)
   }
 
   return (
-    <div ref={combinedRef} className={cn('transition-shadow', isSelected && 'ring-1 ring-primary/40')}>
+    <div
+      className={cn(
+        'transition-shadow',
+        isSelected && 'ring-1 ring-primary/40',
+        isFlashing && 'animate-[flash-ring_0.4s_ease-in-out_3]',
+      )}
+    >
       <button
         className={cn(
-          'flex flex-col w-full text-left px-3 py-1.5 border-l-2 transition-colors hover:bg-accent/50 overflow-hidden',
+          'flex flex-col w-full text-left px-3 py-1.5 border-l-2 transition-colors hover:bg-accent/50 overflow-hidden cursor-pointer',
           isSubagent ? 'bg-muted/20' : '',
           isSelected
             ? 'border-l-primary bg-primary/[0.07] dark:bg-primary/[0.12]'
             : agentColors.border,
         )}
         onClick={handleRowClick}
-        onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
+        onMouseDown={(e) => {
+          if (e.button === 1) e.preventDefault()
+        }}
       >
+        {/* Agent label (framework-owned) */}
         {showAgentLabel && (
-          <div className={cn('text-[10px] opacity-90 dark:opacity-60 leading-tight', agentColors.textOnly)}>
+          <div
+            className={cn(
+              'text-[10px] opacity-90 dark:opacity-60 leading-tight',
+              agentColors.textOnly,
+            )}
+          >
             {isSubagent ? '↳ ' : ''}
             {agent ? (
-              <AgentLabel agent={agent} parentAgent={parentAgent} />
+              <AgentLabel agent={agent} parentAgent={parentAgent ?? null} />
             ) : (
               event.agentId.slice(0, 8)
             )}
           </div>
         )}
 
+        {/* Event row content */}
         <div className="flex items-center gap-2 w-full min-w-0">
-          <span className={cn('shrink-0', !customHex && iconColor)} style={customHex ? { color: customHex } : undefined} title={event.subtype || event.type}>
+          {/* Icon (framework-owned, from enriched event) */}
+          <span
+            className={cn('shrink-0', !customHex && iconColor)}
+            style={customHex ? { color: customHex } : undefined}
+            title={event.labelTooltip ?? event.hookName}
+          >
             <Icon className="h-4 w-4" />
           </span>
+
+          {/* Label (framework-owned) */}
           <span
             className="text-xs font-medium w-16 shrink-0 truncate text-muted-foreground"
-            title={event.subtype || event.type}
+            title={event.labelTooltip ?? event.hookName}
           >
-            {displayLabel}
+            {event.label}
           </span>
-          {isTool && (
+
+          {/* Status indicator (framework-owned) */}
+          {showStatus && (
             <span
               className={cn(
                 'shrink-0',
-                isFailure ? 'text-red-600 dark:text-red-500' : isCompleted ? 'text-green-600 dark:text-green-500' : 'text-yellow-600 dark:text-yellow-500/70',
+                isFailure
+                  ? 'text-red-600 dark:text-red-500'
+                  : isCompleted
+                    ? 'text-green-600 dark:text-green-500'
+                    : 'text-yellow-600 dark:text-yellow-500/70',
               )}
             >
-              {isFailure ? <X className="h-3 w-3" /> : isCompleted ? <Check className="h-3 w-3" /> : <Loader className="h-3 w-3" />}
+              {isFailure ? (
+                <X className="h-3 w-3" />
+              ) : isCompleted ? (
+                <Check className="h-3 w-3" />
+              ) : (
+                <Loader className="h-3 w-3" />
+              )}
             </span>
           )}
-          {isTool && event.toolName && (
-            <span className="text-xs font-medium text-blue-700 dark:text-blue-400 shrink-0">{event.toolName}</span>
-          )}
-          {displaySummary.includes('\n') ? (
-            <div className="text-xs text-muted-foreground flex-1 min-w-0">
-              {displaySummary.split('\n').map((line, i) => (
-                <div key={i} className="truncate">
-                  {line}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <span className="text-xs text-muted-foreground truncate flex-1 min-w-0">
-              {displaySummary}
-            </span>
-          )}
-          <span className="text-[10px] text-muted-foreground/80 dark:text-muted-foreground/60 tabular-nums shrink-0">
+
+          {/* Summary line (agent-class-owned) */}
+          <RowSummary event={event} dataApi={dataApi} />
+
+          {/* Agent class icon + timestamp (framework-owned) */}
+          <span
+            className="flex items-center gap-1 text-[10px] text-muted-foreground/80 dark:text-muted-foreground/60 tabular-nums shrink-0"
+            onMouseEnter={(e) =>
+              showTimestampTooltip(event.timestamp, e.currentTarget.getBoundingClientRect())
+            }
+            onMouseLeave={hideTimestampTooltip}
+          >
+            <AgentClassIcon agentClass={agent?.agentClass} />
             {formatTime(event.timestamp)}
           </span>
         </div>
       </button>
 
-      {isExpanded && <EventDetail event={event} agentMap={agentMap} spawnInfo={spawnInfo} />}
+      {/* Expanded detail (agent-class-owned) */}
+      {isExpanded && (
+        <div className="px-3 py-2 bg-muted/10 border-t border-border/30">
+          <EventDetail event={event} dataApi={dataApi} />
+        </div>
+      )}
     </div>
   )
 })

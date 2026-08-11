@@ -1,12 +1,15 @@
 import { useCallback, useRef, useState } from 'react'
 import { PanelLeftClose, PanelLeftOpen, Moon, Sun, Wifi, WifiOff, Settings } from 'lucide-react'
-import { cn } from '@/lib/utils'
+import { cn, isNewerVersion } from '@/lib/utils'
+import { focusSiblingMatching } from '@/lib/keyboard-nav'
 import { useUIStore } from '@/stores/ui-store'
 import { useTheme } from '@/components/theme-provider'
-import { ProjectList } from './project-list'
+import { ProjectLabelTabs } from './project-label-tabs'
+import { PinnedSessions } from './pinned-sessions'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { SettingsModal } from '@/components/settings/settings-modal'
+import { ChangelogModal } from '@/components/changelog-modal'
 
 interface SidebarProps {
   connected: boolean
@@ -14,9 +17,14 @@ interface SidebarProps {
 
 export function Sidebar({ connected }: SidebarProps) {
   const { sidebarCollapsed, sidebarWidth, setSidebarCollapsed, setSidebarWidth } = useUIStore()
+  const latestVersion = useUIStore((s) => s.latestVersion)
+  const serverVersion = useUIStore((s) => s.serverVersion)
+  const outdated = latestVersion ? isNewerVersion(__APP_VERSION__, latestVersion) : false
+  const versionMismatch = serverVersion ? serverVersion !== __APP_VERSION__ : false
   const { theme, toggleTheme } = useTheme()
   const resizing = useRef(false)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+  const openSettings = useUIStore((s) => s.openSettings)
+  const [changelogOpen, setChangelogOpen] = useState(false)
 
   const sidebarRef = useRef<HTMLDivElement>(null)
 
@@ -53,7 +61,7 @@ export function Sidebar({ connected }: SidebarProps) {
     <div
       ref={sidebarRef}
       className={cn(
-        'relative flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200',
+        '@container relative flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200',
         sidebarCollapsed ? 'w-12' : '',
       )}
       style={sidebarCollapsed ? undefined : { width: sidebarWidth }}
@@ -68,7 +76,9 @@ export function Sidebar({ connected }: SidebarProps) {
         {!sidebarCollapsed && (
           <button
             className="flex items-center gap-2 cursor-pointer hover:opacity-80 transition-opacity"
-            onClick={() => { useUIStore.getState().setSelectedProject(null) }}
+            onClick={() => {
+              useUIStore.getState().setSelectedProject(null)
+            }}
           >
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">
               O
@@ -94,22 +104,39 @@ export function Sidebar({ connected }: SidebarProps) {
       <Separator />
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto p-2">
-        <ProjectList collapsed={sidebarCollapsed} />
+      <div
+        className="flex-1 overflow-y-auto p-2"
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+          const direction = e.key === 'ArrowDown' ? 1 : -1
+          const target = e.target as HTMLElement
+          if (!target.matches('[data-sidebar-item]')) return
+          if (focusSiblingMatching(target, '[data-sidebar-item]', e.currentTarget, direction)) {
+            e.preventDefault()
+          }
+        }}
+      >
+        <PinnedSessions collapsed={sidebarCollapsed} />
+        <ProjectLabelTabs collapsed={sidebarCollapsed} />
       </div>
 
       <Separator />
 
       {/* Footer */}
-      <div className="flex items-center gap-2 p-2 h-10">
+      <div
+        className={cn('flex items-center gap-1 p-2', sidebarCollapsed ? 'flex-col h-auto' : 'h-10')}
+      >
         <Button variant="ghost" size="icon" className="h-7 w-7" onClick={toggleTheme}>
           {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
         </Button>
-        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setSettingsOpen(true)}>
+        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => openSettings()}>
           <Settings className="h-3.5 w-3.5" />
         </Button>
         {!sidebarCollapsed && (
-          <div className="flex items-center gap-1.5 ml-auto text-xs text-muted-foreground">
+          <button
+            className="flex items-center gap-1.5 ml-auto text-xs text-muted-foreground cursor-pointer hover:text-foreground transition-colors"
+            onClick={() => setChangelogOpen(true)}
+          >
             {connected ? (
               <>
                 <Wifi className="h-3 w-3 text-green-500" />
@@ -121,11 +148,24 @@ export function Sidebar({ connected }: SidebarProps) {
                 <span>Disconnected</span>
               </>
             )}
-          </div>
+            <span
+              className={cn(
+                'transition-colors',
+                versionMismatch
+                  ? 'px-1.5 py-0.5 rounded-full border border-red-400 text-red-500 dark:border-red-500 dark:text-red-400'
+                  : outdated
+                    ? 'px-1.5 py-0.5 rounded-full border border-orange-400 text-orange-500 dark:border-orange-500 dark:text-orange-400'
+                    : 'text-muted-foreground/50',
+              )}
+            >
+              v{__APP_VERSION__}
+            </span>
+          </button>
         )}
       </div>
 
-      <SettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
+      <SettingsModal />
+      <ChangelogModal open={changelogOpen} onOpenChange={setChangelogOpen} />
 
       {/* Resize handle */}
       {!sidebarCollapsed && (

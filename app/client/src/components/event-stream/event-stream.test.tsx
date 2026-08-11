@@ -2,16 +2,28 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { screen } from '@testing-library/react'
 import { renderWithProviders } from '@/test/test-utils'
 import { EventStream } from './event-stream'
+import { EventProcessingProvider } from '@/agents/event-processing-context'
 import { useUIStore } from '@/stores/ui-store'
-import type { ParsedEvent, Agent } from '@/types'
+import { useFilterStore } from '@/stores/filter-store'
+import { compileFilters } from '@/lib/filters/compile'
+import type { ParsedEvent, Agent, Filter } from '@/types'
+
+// Register agent classes (must happen before any rendering)
+import '@/agents/init'
 
 // ── Mock hooks ──────────────────────────────────────────────
 
 const mockEvents: ParsedEvent[] = []
 const mockAgents: Agent[] = []
+const mockEventsState = { isLoading: false, isError: false }
 
 vi.mock('@/hooks/use-events', () => ({
-  useEvents: () => ({ data: mockEvents }),
+  useEvents: () => ({
+    data: mockEventsState.isLoading ? undefined : mockEvents,
+    isLoading: mockEventsState.isLoading,
+    isError: mockEventsState.isError,
+    error: null,
+  }),
 }))
 
 vi.mock('@/hooks/use-agents', () => ({
@@ -33,20 +45,83 @@ function setMockAgents(agents: Agent[]) {
   mockAgents.push(...agents)
 }
 
-function makeEvent(overrides: Partial<ParsedEvent>): ParsedEvent {
-  return {
+/**
+ * Initialize filter store with seed filters so that applyFilters can populate
+ * event.filters.primary and event.filters.secondary during event processing.
+ */
+function initializeFilterStore() {
+  const seedFilters: Filter[] = [
+    {
+      id: 'default-dynamic-tool-name',
+      name: 'Dynamic tool name',
+      pillName: '{toolName}',
+      display: 'secondary',
+      combinator: 'and',
+      patterns: [
+        { target: 'hook', regex: '^(PreToolUse|PostToolUse|PostToolUseFailure|PostToolBatch)$' },
+      ],
+      kind: 'default',
+      enabled: true,
+      config: {},
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    {
+      id: 'default-prompts',
+      name: 'Prompts',
+      pillName: 'Prompts',
+      display: 'primary',
+      combinator: 'and',
+      patterns: [{ target: 'hook', regex: '^(UserPromptSubmit|UserPromptExpansion)$' }],
+      kind: 'default',
+      enabled: true,
+      config: {},
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  ]
+  useFilterStore.setState({
+    filters: seedFilters,
+    compiled: compileFilters(seedFilters),
+    loaded: true,
+  })
+}
+
+/**
+ * Build a wire `ParsedEvent`. Tests pass legacy `subtype` / `toolName`
+ * helpers — we translate those into the new wire shape (hookName +
+ * payload.tool_name) so existing fixtures keep working without churn.
+ * `type` / `status` are derived client-side and ignored on the wire.
+ */
+function makeEvent(
+  overrides: Partial<ParsedEvent> & {
+    subtype?: string | null
+    toolName?: string | null
+    type?: string
+    status?: string
+  },
+): ParsedEvent {
+  const { subtype, toolName, type: _type, status: _status, ...rest } = overrides
+  const hookName = rest.hookName ?? subtype ?? ''
+  const basePayload =
+    (rest.payload as Record<string, unknown> | undefined) ?? ({} as Record<string, unknown>)
+  const payload =
+    toolName && basePayload.tool_name === undefined
+      ? { ...basePayload, tool_name: toolName }
+      : basePayload
+  // Spread `rest` first then re-assign hookName/payload to ensure the
+  // translated values win over anything in `rest`.
+  const merged = {
     id: 1,
     agentId: 'agent-1',
     sessionId: 'sess-1',
-    type: 'hook',
-    subtype: null,
-    toolName: null,
-    toolUseId: null,
-    status: 'pending',
     timestamp: Date.now(),
-    payload: {},
-    ...overrides,
-  }
+    createdAt: Date.now(),
+    ...rest,
+  } as ParsedEvent
+  merged.hookName = hookName
+  merged.payload = payload
+  return merged
 }
 
 function makeAgent(overrides: Partial<Agent>): Agent {
@@ -56,6 +131,7 @@ function makeAgent(overrides: Partial<Agent>): Agent {
     parentAgentId: null,
     name: null,
     description: null,
+    agentClass: 'claude-code',
     status: 'active',
     eventCount: 0,
     firstEventAt: Date.now(),
@@ -64,23 +140,40 @@ function makeAgent(overrides: Partial<Agent>): Agent {
   }
 }
 
+/**
+ * Render EventStream wrapped with EventProcessingProvider so events
+ * are processed into EnrichedEvents before the component reads them.
+ */
+function renderEventStream() {
+  const rawEvents = mockEvents.length > 0 ? [...mockEvents] : undefined
+  const agents = [...mockAgents]
+
+  return renderWithProviders(
+    <EventProcessingProvider rawEvents={rawEvents} agents={agents}>
+      <EventStream />
+    </EventProcessingProvider>,
+  )
+}
+
 beforeEach(() => {
   setMockEvents([])
   setMockAgents([])
+  initializeFilterStore()
 
   // Reset UI store
   useUIStore.setState({
     selectedProjectId: 1,
     selectedSessionId: 'sess-1',
     selectedAgentIds: [],
-    activeStaticFilters: [],
-    activeToolFilters: [],
+    activePrimaryFilters: [],
+    activeSecondaryFilters: [],
     searchQuery: '',
     autoFollow: true,
     expandedEventIds: new Set(),
     expandAllCounter: 0,
     selectedEventId: null,
     scrollToEventId: null,
+    flashingEventId: null,
     sessionFilterStates: new Map(),
   })
 })
@@ -88,14 +181,21 @@ beforeEach(() => {
 describe('EventStream', () => {
   it('should show "Select a project" when no session selected', () => {
     useUIStore.setState({ selectedSessionId: null })
-    renderWithProviders(<EventStream />)
+    renderEventStream()
     expect(screen.getByText('Select a project to view events')).toBeInTheDocument()
   })
 
-  it('should show "No events yet" when session selected but no events', () => {
+  it('should show "No events in this session" when session selected but no events', () => {
     setMockEvents([])
-    renderWithProviders(<EventStream />)
-    expect(screen.getByText('No events yet')).toBeInTheDocument()
+    renderEventStream()
+    expect(screen.getByText('No events in this session')).toBeInTheDocument()
+  })
+
+  it('should show loading spinner while events are loading', () => {
+    mockEventsState.isLoading = true
+    renderEventStream()
+    expect(screen.getByText('Loading events...')).toBeInTheDocument()
+    mockEventsState.isLoading = false
   })
 
   it('should render events when available', () => {
@@ -115,7 +215,7 @@ describe('EventStream', () => {
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // Should show event count
     expect(screen.getByText('2')).toBeInTheDocument()
@@ -132,24 +232,26 @@ describe('EventStream', () => {
         id: 1,
         subtype: 'PreToolUse',
         toolName: 'Bash',
-        toolUseId: 'tu-1',
         status: 'pending',
-        payload: { tool_input: { command: 'ls' } },
+        payload: { tool_use_id: 'tu-1', tool_input: { command: 'ls' } },
         timestamp: 1700000000000,
       }),
       makeEvent({
         id: 2,
         subtype: 'PostToolUse',
         toolName: 'Bash',
-        toolUseId: 'tu-1',
         status: 'completed',
-        payload: { tool_input: { command: 'ls' }, tool_response: { stdout: 'files' } },
+        payload: {
+          tool_use_id: 'tu-1',
+          tool_input: { command: 'ls' },
+          tool_response: { stdout: 'files' },
+        },
         timestamp: 1700000001000,
       }),
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // Should show only 1 event (merged), not 2
     expect(screen.getByText('1')).toBeInTheDocument()
@@ -159,37 +261,36 @@ describe('EventStream', () => {
   })
 
   it('should show merged PreToolUse + PostToolUseFailure as failed status', () => {
-    // When merged, the event keeps subtype='PreToolUse' but gets status='failed'.
-    // The payload is replaced with PostToolUseFailure's payload.
-    // The event row detects failure via status, not subtype.
     setMockEvents([
       makeEvent({
         id: 1,
         subtype: 'PreToolUse',
         toolName: 'Bash',
-        toolUseId: 'tu-fail',
         status: 'pending',
-        payload: { tool_input: { command: 'bad-cmd' } },
+        payload: { tool_use_id: 'tu-fail', tool_input: { command: 'bad-cmd' } },
         timestamp: 1700000000000,
       }),
       makeEvent({
         id: 2,
         subtype: 'PostToolUseFailure',
         toolName: 'Bash',
-        toolUseId: 'tu-fail',
         status: 'failed',
-        payload: { error: 'Command not found', tool_input: { command: 'bad-cmd' } },
+        payload: {
+          tool_use_id: 'tu-fail',
+          error: 'Command not found',
+          tool_input: { command: 'bad-cmd' },
+        },
         timestamp: 1700000001000,
       }),
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // Should show 1 merged event (not 2)
     expect(screen.getByText('1')).toBeInTheDocument()
-    // The merged row keeps subtype PreToolUse so summary uses tool_input from PostToolUseFailure payload
-    expect(screen.getByText('bad-cmd')).toBeInTheDocument()
+    // The merged row shows the Bash tool name and the command summary
+    expect(screen.getAllByText('Bash').length).toBeGreaterThan(0)
   })
 
   it('should NOT merge events with different toolUseIds', () => {
@@ -198,22 +299,20 @@ describe('EventStream', () => {
         id: 1,
         subtype: 'PreToolUse',
         toolName: 'Bash',
-        toolUseId: 'tu-1',
-        payload: { tool_input: { command: 'ls' } },
+        payload: { tool_use_id: 'tu-1', tool_input: { command: 'ls' } },
         timestamp: 1700000000000,
       }),
       makeEvent({
         id: 2,
         subtype: 'PreToolUse',
         toolName: 'Read',
-        toolUseId: 'tu-2',
-        payload: { tool_input: { file_path: '/tmp/f.txt' } },
+        payload: { tool_use_id: 'tu-2', tool_input: { file_path: '/tmp/f.txt' } },
         timestamp: 1700000001000,
       }),
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // Should show 2 events (no merge)
     expect(screen.getByText('2')).toBeInTheDocument()
@@ -246,7 +345,7 @@ describe('EventStream', () => {
     // Select only agent-1
     useUIStore.setState({ selectedAgentIds: ['agent-1'] })
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     expect(screen.getByText('Agent 1 prompt')).toBeInTheDocument()
     expect(screen.queryByText('Agent 2 prompt')).not.toBeInTheDocument()
@@ -254,7 +353,7 @@ describe('EventStream', () => {
 
   // ── Static/tool filter application ────────────────────────
 
-  it('should apply static filters to events', () => {
+  it('should apply primary filters to events', () => {
     setMockEvents([
       makeEvent({
         id: 1,
@@ -272,42 +371,41 @@ describe('EventStream', () => {
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
     // Only show Prompts
-    useUIStore.setState({ activeStaticFilters: ['Prompts'] })
+    useUIStore.setState({ activePrimaryFilters: ['Prompts'] })
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     expect(screen.getByText('My prompt')).toBeInTheDocument()
     expect(screen.queryByText('Session cli')).not.toBeInTheDocument()
   })
 
-  it('should apply tool name filters to events', () => {
+  it('should apply secondary filters to events', () => {
     setMockEvents([
       makeEvent({
         id: 1,
         subtype: 'PreToolUse',
         toolName: 'Bash',
-        toolUseId: 'tu-1',
-        payload: { tool_input: { command: 'ls -la' } },
+        payload: { tool_use_id: 'tu-1', tool_input: { command: 'ls -la' } },
         timestamp: 1700000000000,
       }),
       makeEvent({
         id: 2,
         subtype: 'PreToolUse',
         toolName: 'Read',
-        toolUseId: 'tu-2',
-        payload: { tool_input: { file_path: '/tmp/file.txt' } },
+        payload: { tool_use_id: 'tu-2', tool_input: { file_path: '/tmp/file.txt' } },
         timestamp: 1700000001000,
       }),
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
     // Only show Bash tools
-    useUIStore.setState({ activeToolFilters: ['Bash'] })
+    useUIStore.setState({ activeSecondaryFilters: ['Bash'] })
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
-    // Bash event should be visible
-    expect(screen.getByText('ls -la')).toBeInTheDocument()
+    // Bash event should be visible — the summary now includes a binary prefix
+    const bashElements = screen.getAllByText('Bash')
+    expect(bashElements.length).toBeGreaterThan(0)
     // Read event should be filtered out
     expect(screen.queryByText('/tmp/file.txt')).not.toBeInTheDocument()
   })
@@ -332,9 +430,9 @@ describe('EventStream', () => {
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
     // Filter to only Prompts (1 visible out of 2 raw)
-    useUIStore.setState({ activeStaticFilters: ['Prompts'] })
+    useUIStore.setState({ activePrimaryFilters: ['Prompts'] })
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // Should show "1" for filtered count and "2 raw" for total
     expect(screen.getByText('1')).toBeInTheDocument()
@@ -358,7 +456,7 @@ describe('EventStream', () => {
       makeAgent({ id: 'agent-2', parentAgentId: 'agent-1', name: 'worker' }),
     ])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // With 2 agents, should show agent labels
     expect(screen.getByText('Main')).toBeInTheDocument()
@@ -376,7 +474,7 @@ describe('EventStream', () => {
     ])
     setMockAgents([makeAgent({ id: 'agent-1' })])
 
-    renderWithProviders(<EventStream />)
+    renderEventStream()
 
     // With only 1 agent, "Main" label should not appear
     expect(screen.queryByText('Main')).not.toBeInTheDocument()

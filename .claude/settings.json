@@ -3,16 +3,40 @@
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "AGENTS_OBSERVE_PROJECT_SLUG": "agents-observe",
     "AGENTS_OBSERVE_LOG_LEVEL": "trace",
-    "AGENTS_OBSERVE_LOGS_DIR": "./logs"
+    "AGENTS_OBSERVE_SHUTDOWN_DELAY_MS": "30000",
+    "AGENTS_OBSERVE_NOTIFICATION_ON_EVENTS": "Stop,Notification",
+    "AGENTS_OBSERVE_TRANSCRIPT_STATS": 1
   },
   "hooks": {
+    "Setup": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -23,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -34,7 +58,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -45,7 +80,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -56,7 +91,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook-autostart"
           }
         ]
       }
@@ -67,7 +102,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -78,7 +113,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -89,7 +124,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -100,7 +135,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -111,7 +146,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -122,7 +157,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -133,7 +168,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -144,7 +179,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -155,7 +190,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -166,7 +201,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -177,7 +223,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -188,7 +234,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -199,7 +245,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -210,7 +256,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -221,7 +267,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -232,7 +278,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -243,7 +289,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -254,18 +300,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
-          }
-        ]
-      }
-    ],
-    "WorktreeCreate": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
@@ -276,7 +311,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $CLAUDE_PROJECT_DIR/hooks/scripts/observe_cli.mjs hook"
+            "command": "bash $CLAUDE_PROJECT_DIR/hooks/scripts/hook.sh"
           }
         ]
       }
